@@ -22,3 +22,24 @@ ORDER BY
     i.index_id,
     ic.is_included_column,
     ic.key_ordinal;
+
+
+USE MARSPROD;
+GO
+
+SELECT
+    i.name AS IndexName,
+    i.type_desc AS IndexType,
+    ISNULL(us.user_seeks, 0) AS UserSeeks,
+    ISNULL(us.user_scans, 0) AS UserScans,
+    ISNULL(us.user_lookups, 0) AS UserLookups,
+    ISNULL(us.user_updates, 0) AS UserUpdates
+FROM sys.indexes i
+LEFT JOIN sys.dm_db_index_usage_stats us
+    ON i.object_id = us.object_id
+    AND i.index_id = us.index_id
+    AND us.database_id = DB_ID()
+WHERE i.object_id =
+    OBJECT_ID('dbo.')
+ORDER BY i.index_id;
+
