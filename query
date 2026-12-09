@@ -1,0 +1,5 @@
+     SELECT     us.user_name,            us.user_id_pk,              us.mobile,     us.user_group_id_pk,     ISNULL(fus.BDE_ENABLED,0) AS  BDE_ENABLED,     ISNULL(fus.RESTRICT_DOC_DOWNLOAD,0) as RESTRICT_DOC_DOWNLOAD      FROM     fcs_user us WITH(NOLOCK)     left join FCS_USERGROUP fus  WITH(NOLOCK)     on us.user_group_id_pk=fus.user_group_id_pk   
+
+     WHERE     us.company_id_pk = 'aTR'    AND     user_id_pk=''    AND     us.DELETED_BY IS NULL    AND          SUSPEND=0    ORDER BY us.user_name     
+
+ 
