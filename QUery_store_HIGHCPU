@@ -1,0 +1,62 @@
+
+DECLARE @StartLocal DATETIMEOFFSET =
+    '2026-12-09 15:30:00 +05:30';
+
+DECLARE @EndLocal DATETIMEOFFSET =
+    '2026-12-09 16:00:00 +05:30';
+
+DECLARE @StartUTC DATETIMEOFFSET =
+    SWITCHOFFSET(@StartLocal, '+00:00');
+
+DECLARE @EndUTC DATETIMEOFFSET =
+    SWITCHOFFSET(@EndLocal, '+00:00');
+
+SELECT TOP (20)
+    q.query_id,
+    p.plan_id,
+    qt.query_sql_text,
+
+    SUM(rs.count_executions) AS ExecutionCount,
+
+    CAST(
+        SUM(rs.avg_cpu_time * rs.count_executions)
+        / NULLIF(SUM(rs.count_executions), 0) / 1000.0
+        AS DECIMAL(18,2)
+    ) AS AvgCPU_ms,
+
+    CAST(
+        SUM(rs.avg_cpu_time * rs.count_executions)
+        / 1000.0
+        AS DECIMAL(18,2)
+    ) AS TotalCPU_ms,
+
+    CAST(
+        SUM(rs.avg_duration * rs.count_executions)
+        / NULLIF(SUM(rs.count_executions), 0) / 1000.0
+        AS DECIMAL(18,2)
+    ) AS AvgDuration_ms,
+
+    MIN(rsi.start_time) AS IntervalStart,
+    MAX(rsi.end_time) AS IntervalEnd
+
+FROM sys.query_store_query q
+INNER JOIN sys.query_store_query_text qt
+    ON q.query_text_id = qt.query_text_id
+INNER JOIN sys.query_store_plan p
+    ON q.query_id = p.query_id
+INNER JOIN sys.query_store_runtime_stats rs
+    ON p.plan_id = rs.plan_id
+INNER JOIN sys.query_store_runtime_stats_interval rsi
+    ON rs.runtime_stats_interval_id =
+       rsi.runtime_stats_interval_id
+
+WHERE rsi.start_time < @EndUTC
+  AND rsi.end_time > @StartUTC
+  AND rs.execution_type = 0
+
+GROUP BY
+    q.query_id,
+    p.plan_id,
+    qt.query_sql_text
+
+ORDER BY TotalCPU_ms DESC;
