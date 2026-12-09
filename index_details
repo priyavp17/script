@@ -24,8 +24,7 @@ ORDER BY
     ic.key_ordinal;
 
 
-USE MARSPROD;
-GO
+
 
 SELECT
     i.name AS IndexName,
