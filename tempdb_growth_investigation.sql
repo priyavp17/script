@@ -311,3 +311,5 @@ WHERE  s.name = N'tempdb_growth_watch' AND t.target_name = N'ring_buffer';
 -- ALTER EVENT SESSION [tempdb_growth_watch] ON SERVER STATE = STOP;
 -- DROP EVENT SESSION  [tempdb_growth_watch] ON SERVER;
 */
+
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Temp\Collect-MARSPROD-Evidence.ps1 -SqlServer localhost
