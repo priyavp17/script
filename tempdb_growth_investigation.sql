@@ -1,315 +1,192 @@
-/*=====================================================================
-  tempdb_growth_investigation.sql
-  Purpose : Root-cause investigation for sudden tempdb growth / low disk
-            space (Error 1105 on tempdb PRIMARY filegroup).
-  Target  : SQL Server 2019+ (works on 2017 for most sections)
-  Usage   : 1) Set @WindowStart / @WindowEnd below (server local time).
-            2) Run in SSMS. Each section returns its own result set.
-  Needs   : sysadmin, or VIEW SERVER STATE + ALTER TRACE + msdb read
-            access + read access to the ReportServer database.
-  Safety  : Read-only. Nothing in sections 1-11 changes the server.
-            Section 12 (Extended Events) is commented out; review first.
-=====================================================================*/
+#requires -Version 5.1
+<#
+  MARSPROD mirroring RCA - evidence collector (READ-ONLY, normal user is enough)
+  Run on EACH server: MARSPRODDB-01 (principal) and vm-cp-dr-marsdb (mirror).
+  Changes nothing. Uses your Windows login (no passwords).
+  Output: C:\Temp\MARSPROD_RCA\<SERVER>_<timestamp>.zip  -> send this zip.
+#>
+param(
+    [string]$SqlServer = 'localhost',
+    [string]$OutRoot   = 'C:\Temp\MARSPROD_RCA'
+)
+
+$ErrorActionPreference = 'Continue'
+$stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$dir   = Join-Path $OutRoot ('{0}_{1}' -f $env:COMPUTERNAME, $stamp)
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$readme = Join-Path $dir '00_README.txt'
+
+function Write-Note([string]$msg) {
+    Add-Content -Path $readme -Value ('{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg)
+}
+
+Write-Note "Computer: $env:COMPUTERNAME | SQL: $SqlServer | Run by: $env:USERNAME | PowerShell: $($PSVersionTable.PSVersion)"
+Write-Note 'Running as a normal user. Errors in 04_disk_and_storage.txt about access may be expected.'
+
+# Incident windows (server local time, IST). About +/- 1 hour around each event.
+$windows = @(
+    [pscustomobject]@{ N='01_2026-10-20_suspend'; S='2026-10-20 15:30'; E='2026-10-20 17:30' },
+    [pscustomobject]@{ N='02_2026-11-01_io15s';   S='2026-11-01 08:30'; E='2026-11-01 09:30' },
+    [pscustomobject]@{ N='03_2026-11-16_suspend'; S='2026-11-16 13:30'; E='2026-11-16 15:30' },
+    [pscustomobject]@{ N='04_2026-11-19_suspend'; S='2026-11-19 12:30'; E='2026-11-19 14:30' },
+    [pscustomobject]@{ N='05_2026-12-09_suspend'; S='2026-12-09 15:15'; E='2026-12-09 17:15' },
+    [pscustomobject]@{ N='06_2026-12-10_suspend'; S='2026-12-10 10:00'; E='2026-12-10 11:30' }
+)
+
+# ---------- 1. SQL Server evidence (01_sql_evidence.txt) ----------
+$sql = @'
 SET NOCOUNT ON;
+PRINT '=== 1. Server and start time ===';
+SELECT @@SERVERNAME AS server_name, @@VERSION AS version_text,
+       (SELECT sqlserver_start_time FROM sys.dm_os_sys_info) AS sql_started, GETDATE() AS sql_now;
 
-DECLARE @WindowStart datetime = '2026-12-10 09:00';   -- <-- EDIT
-DECLARE @WindowEnd   datetime = '2026-12-10 12:00';   -- <-- EDIT
+PRINT '=== 2. Mirroring state, endpoint, connections ===';
+SELECT DB_NAME(m.database_id) AS db, m.mirroring_role_desc, m.mirroring_state_desc,
+       m.mirroring_safety_level_desc, m.mirroring_partner_name, m.mirroring_partner_instance,
+       m.mirroring_connection_timeout, m.mirroring_redo_queue
+FROM sys.database_mirroring m WHERE m.mirroring_guid IS NOT NULL;
+SELECT e.name, e.state_desc, e.role_desc, e.connection_auth_desc, t.port
+FROM sys.database_mirroring_endpoints e JOIN sys.tcp_endpoints t ON e.endpoint_id = t.endpoint_id;
+SELECT * FROM sys.dm_db_mirroring_connections;
 
-
-/*---------------------------------------------------------------------
-  1. Free space on the volume(s) holding tempdb files  (URGENT, run first)
----------------------------------------------------------------------*/
-SELECT DISTINCT
-       vs.volume_mount_point,
-       vs.logical_volume_name,
-       total_gb     = CAST(vs.total_bytes     / 1073741824.0 AS decimal(10,2)),
-       available_gb = CAST(vs.available_bytes / 1073741824.0 AS decimal(10,2)),
-       pct_free     = CAST(100.0 * vs.available_bytes / vs.total_bytes AS decimal(5,2))
-FROM   sys.master_files AS mf
-CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs
-WHERE  mf.database_id = 2;
-
-
-/*---------------------------------------------------------------------
-  2. tempdb file layout: current size, growth setting, max size
-     (equal sizes + equal growth expected; unlimited max on system
-      drive is a risk)
----------------------------------------------------------------------*/
-SELECT name,
-       file_id,
-       type_desc,
-       physical_name,
-       current_size_mb = CAST(size AS bigint) * 8 / 1024,
-       growth_setting  = CASE WHEN is_percent_growth = 1
-                              THEN CAST(growth AS varchar(10)) + ' %'
-                              ELSE CAST(CAST(growth AS bigint) * 8 / 1024 AS varchar(20)) + ' MB' END,
-       max_size_mb     = CASE WHEN max_size = -1 THEN NULL
-                              ELSE CAST(max_size AS bigint) * 8 / 1024 END,   -- NULL = unlimited
-       max_size_note   = CASE WHEN max_size = -1 THEN 'UNLIMITED' ELSE 'Capped' END
-FROM   tempdb.sys.database_files
-ORDER  BY type_desc, file_id;
-
-
-/*---------------------------------------------------------------------
-  3. What is inside tempdb right now?
-     internal_mb      -> sorts, hash joins, spools, spills
-     user_object_mb   -> #temp tables, table variables
-     version_store_mb -> RCSI / snapshot isolation, long transactions
----------------------------------------------------------------------*/
-SELECT total_mb         = SUM(total_page_count) * 8 / 1024,
-       user_object_mb   = SUM(user_object_reserved_page_count) * 8 / 1024,
-       internal_mb      = SUM(internal_object_reserved_page_count) * 8 / 1024,
-       version_store_mb = SUM(version_store_reserved_page_count) * 8 / 1024,
-       free_mb          = SUM(unallocated_extent_page_count) * 8 / 1024
-FROM   tempdb.sys.dm_db_file_space_usage;
-
-
-/*---------------------------------------------------------------------
-  4. Sessions currently consuming tempdb (session + running tasks)
-     Follow up on a big one with:  DBCC INPUTBUF(<session_id>);
----------------------------------------------------------------------*/
-;WITH ss AS (
-    SELECT session_id,
-           user_pages     = CAST(SUM(user_objects_alloc_page_count     - user_objects_dealloc_page_count)     AS bigint),
-           internal_pages = CAST(SUM(internal_objects_alloc_page_count - internal_objects_dealloc_page_count) AS bigint)
-    FROM   sys.dm_db_session_space_usage
-    GROUP  BY session_id
-), tt AS (
-    SELECT session_id,
-           user_pages     = CAST(SUM(user_objects_alloc_page_count     - user_objects_dealloc_page_count)     AS bigint),
-           internal_pages = CAST(SUM(internal_objects_alloc_page_count - internal_objects_dealloc_page_count) AS bigint)
-    FROM   sys.dm_db_task_space_usage
-    GROUP  BY session_id
-)
-SELECT TOP (25)
-       s.session_id,
-       s.login_name,
-       s.host_name,
-       s.program_name,
-       s.status,
-       user_mb     = (ISNULL(ss.user_pages, 0)     + ISNULL(tt.user_pages, 0))     * 8 / 1024,
-       internal_mb = (ISNULL(ss.internal_pages, 0) + ISNULL(tt.internal_pages, 0)) * 8 / 1024,
-       r.start_time,
-       r.wait_type,
-       running_sql = SUBSTRING(t.text, (r.statement_start_offset / 2) + 1,
-                     ((CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(t.text)
-                        ELSE r.statement_end_offset END - r.statement_start_offset) / 2) + 1)
-FROM   sys.dm_exec_sessions AS s
-LEFT   JOIN ss ON ss.session_id = s.session_id
-LEFT   JOIN tt ON tt.session_id = s.session_id
-LEFT   JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
-OUTER  APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
-WHERE  s.is_user_process = 1
-ORDER  BY (ISNULL(ss.internal_pages, 0) + ISNULL(tt.internal_pages, 0)
-         + ISNULL(ss.user_pages, 0)     + ISNULL(tt.user_pages, 0)) DESC;
-
-
-/*---------------------------------------------------------------------
-  5. Version store / long-running open transactions
----------------------------------------------------------------------*/
--- 5a. Oldest open transactions
-SELECT TOP (20)
-       st.session_id,
-       s.login_name,
-       s.host_name,
-       s.program_name,
-       s.status,
-       at.transaction_id,
-       at.transaction_begin_time,
-       open_minutes = DATEDIFF(MINUTE, at.transaction_begin_time, GETDATE())
-FROM   sys.dm_tran_active_transactions        AS at
-JOIN   sys.dm_tran_session_transactions       AS st ON st.transaction_id = at.transaction_id
-JOIN   sys.dm_exec_sessions                   AS s  ON s.session_id      = st.session_id
-ORDER  BY at.transaction_begin_time;
-
--- 5b. Active snapshot transactions (these hold version store rows)
-SELECT session_id, transaction_id, elapsed_time_seconds, is_snapshot
-FROM   sys.dm_tran_active_snapshot_database_transactions
-ORDER  BY elapsed_time_seconds DESC;
-
--- 5c. Version store size per database (SQL 2017+)
-SELECT database_name = DB_NAME(database_id),
-       reserved_mb   = reserved_space_kb / 1024
-FROM   tempdb.sys.dm_tran_version_store_space_usage
-ORDER  BY reserved_space_kb DESC;
-
--- 5d. Which databases use snapshot isolation / RCSI
-SELECT name,
-       snapshot_isolation_state_desc,
-       is_read_committed_snapshot_on
-FROM   sys.databases
-WHERE  snapshot_isolation_state <> 0 OR is_read_committed_snapshot_on = 1;
-
-
-/*---------------------------------------------------------------------
-  6. WHEN did tempdb grow, and who caused it? (Default trace)
-     Event 92 = Data File Auto Grow, 93 = Log File Auto Grow.
-     Note: default trace rolls over (5 x 20 MB); old events may be gone.
----------------------------------------------------------------------*/
-DECLARE @TracePath nvarchar(260) =
-    (SELECT LEFT(path, LEN(path) - CHARINDEX('\', REVERSE(path)) + 1) + N'log.trc'
-     FROM   sys.traces WHERE is_default = 1);
-
-SELECT t.StartTime,
-       event_name   = CASE t.EventClass WHEN 92 THEN 'Data file auto grow'
-                                        WHEN 93 THEN 'Log file auto grow' END,
-       t.DatabaseName,
-       t.FileName,
-       growth_mb    = CAST(t.IntegerData * 8 / 1024.0 AS decimal(12,1)),
-       duration_ms  = t.Duration / 1000,
-       t.SPID,
-       t.LoginName,
-       t.HostName,
-       t.ApplicationName
-FROM   sys.fn_trace_gettable(@TracePath, DEFAULT) AS t
-WHERE  t.EventClass IN (92, 93)
-  AND  t.DatabaseName = N'tempdb'
-  AND  t.StartTime BETWEEN @WindowStart AND @WindowEnd
-ORDER  BY t.StartTime;
-
-
-/*---------------------------------------------------------------------
-  7. SQL Agent jobs that overlapped the window
-     (index rebuilds, stats updates, ETL, backups, report jobs)
----------------------------------------------------------------------*/
-;WITH h AS (
-    SELECT j.name AS job_name,
-           jh.step_id,
-           jh.step_name,
-           jh.run_status,
-           StartTime = msdb.dbo.agent_datetime(jh.run_date, jh.run_time),
-           dur_sec   = (jh.run_duration / 10000) * 3600
-                     + ((jh.run_duration / 100) % 100) * 60
-                     + (jh.run_duration % 100)
-    FROM   msdb.dbo.sysjobhistory AS jh
-    JOIN   msdb.dbo.sysjobs       AS j ON j.job_id = jh.job_id
-)
-SELECT job_name,
-       step_id,
-       step_name,
-       status  = CASE run_status WHEN 0 THEN 'Failed' WHEN 1 THEN 'Succeeded'
-                                 WHEN 2 THEN 'Retry'  WHEN 3 THEN 'Canceled'
-                                 WHEN 4 THEN 'In progress' END,
-       StartTime,
-       EndTime = DATEADD(SECOND, dur_sec, StartTime),
-       dur_sec
-FROM   h
-WHERE  StartTime <= @WindowEnd
-  AND  DATEADD(SECOND, dur_sec, StartTime) >= @WindowStart
-ORDER  BY StartTime;
-
-
-/*---------------------------------------------------------------------
-  8. SSRS executions in the window (large RowCount / ByteCount / long
-     TimeProcessing are the suspects). Skipped if ReportServer is absent.
----------------------------------------------------------------------*/
-IF DB_ID(N'ReportServer') IS NOT NULL
+PRINT '=== 3. SQL error log search (current log + archives 0-6) ===';
+CREATE TABLE #hits (kw NVARCHAR(50) NULL, LogDate DATETIME, ProcessInfo NVARCHAR(100), Text NVARCHAR(MAX));
+DECLARE @kws TABLE (kw NVARCHAR(50));
+INSERT INTO @kws (kw) VALUES (N'15 seconds'), (N'845'), (N'1453'), (N'suspend'), (N'resum'), (N'mirror');
+DECLARE @kw NVARCHAR(50), @i INT;
+DECLARE kw_cur CURSOR LOCAL FAST_FORWARD FOR SELECT kw FROM @kws;
+OPEN kw_cur;
+FETCH NEXT FROM kw_cur INTO @kw;
+WHILE @@FETCH_STATUS = 0
 BEGIN
-    EXEC sys.sp_executesql
-        N'SELECT TOP (100)
-                 TimeStart, TimeEnd, ItemPath, UserName, RequestType, [Format], Status,
-                 [RowCount], ByteCount,
-                 TimeDataRetrieval_ms = TimeDataRetrieval,
-                 TimeProcessing_ms    = TimeProcessing,
-                 TimeRendering_ms     = TimeRendering
-          FROM   ReportServer.dbo.ExecutionLog3
-          WHERE  TimeStart BETWEEN @s AND @e
-          ORDER  BY ByteCount DESC, [RowCount] DESC;',
-        N'@s datetime, @e datetime', @s = @WindowStart, @e = @WindowEnd;
+    SET @i = 0;
+    WHILE @i <= 6
+    BEGIN
+        INSERT INTO #hits (LogDate, ProcessInfo, Text) EXEC master.dbo.xp_readerrorlog @i, 1, @kw;
+        UPDATE #hits SET kw = @kw WHERE kw IS NULL;
+        SET @i = @i + 1;
+    END
+    FETCH NEXT FROM kw_cur INTO @kw;
 END
-ELSE
-    SELECT 'ReportServer database not found on this instance' AS info;
+CLOSE kw_cur; DEALLOCATE kw_cur;
+SELECT kw, LogDate, ProcessInfo, Text FROM #hits ORDER BY LogDate, kw;
+
+PRINT '=== 4. I/O latency since SQL Server started (cumulative) ===';
+SELECT DB_NAME(vfs.database_id) AS db, mf.type_desc, mf.physical_name,
+       vfs.num_of_reads, vfs.io_stall_read_ms,
+       CAST(vfs.io_stall_read_ms * 1.0 / NULLIF(vfs.num_of_reads, 0) AS DECIMAL(12,2)) AS avg_read_ms,
+       vfs.num_of_writes, vfs.io_stall_write_ms,
+       CAST(vfs.io_stall_write_ms * 1.0 / NULLIF(vfs.num_of_writes, 0) AS DECIMAL(12,2)) AS avg_write_ms
+FROM sys.dm_io_virtual_file_stats(NULL, NULL) vfs
+JOIN sys.master_files mf ON vfs.database_id = mf.database_id AND vfs.file_id = mf.file_id
+ORDER BY avg_write_ms DESC;
+
+PRINT '=== 5. MARSPROD log state ===';
+SELECT name, state_desc, recovery_model_desc, log_reuse_wait_desc FROM sys.databases WHERE name = 'MARSPROD';
+DBCC SQLPERF (LOGSPACE);
+
+PRINT '=== 6. MARSPROD backups, last 60 days ===';
+SELECT bs.database_name, bs.type, bs.backup_start_date, bs.backup_finish_date, bmf.physical_device_name
+FROM msdb.dbo.backupset bs
+LEFT JOIN msdb.dbo.backupmediafamily bmf ON bmf.media_set_id = bs.media_set_id
+WHERE bs.database_name = 'MARSPROD' AND bs.backup_start_date >= DATEADD(DAY, -60, GETDATE())
+ORDER BY bs.backup_start_date;
+
+PRINT '=== 7. SQL Agent jobs run in the incident windows ===';
+SELECT j.name, h.step_name, h.run_date, h.run_time, h.run_duration, h.run_status, LEFT(h.message, 300) AS message
+FROM msdb.dbo.sysjobhistory h JOIN msdb.dbo.sysjobs j ON h.job_id = j.job_id
+WHERE (h.run_date = 20261020 AND h.run_time BETWEEN 153000 AND 173000)
+   OR (h.run_date = 20261101 AND h.run_time BETWEEN 83000 AND 93000)
+   OR (h.run_date = 20261116 AND h.run_time BETWEEN 133000 AND 153000)
+   OR (h.run_date = 20261119 AND h.run_time BETWEEN 123000 AND 143000)
+   OR (h.run_date = 20261209 AND h.run_time BETWEEN 151500 AND 171500)
+   OR (h.run_date = 20261210 AND h.run_time BETWEEN 100000 AND 113000)
+ORDER BY h.run_date, h.run_time;
+
+PRINT '=== 8. Default trace: mirroring and ALTER DATABASE events ===';
+DECLARE @tp NVARCHAR(260) = (SELECT path FROM sys.traces WHERE is_default = 1);
+SELECT StartTime, LoginName, HostName, ApplicationName, EventClass,
+       LEFT(CAST(TextData AS NVARCHAR(MAX)), 400) AS TextData
+FROM sys.fn_trace_gettable(@tp, DEFAULT)
+WHERE CAST(TextData AS NVARCHAR(MAX)) LIKE N'%PARTNER%'
+   OR CAST(TextData AS NVARCHAR(MAX)) LIKE N'%MIRROR%'
+   OR CAST(TextData AS NVARCHAR(MAX)) LIKE N'%SUSPEND%'
+   OR CAST(TextData AS NVARCHAR(MAX)) LIKE N'%RESUME%'
+   OR CAST(TextData AS NVARCHAR(MAX)) LIKE N'%ALTER DATABASE%'
+ORDER BY StartTime;
+
+PRINT '=== DONE ===';
+'@
+$sqlFile = Join-Path $dir 'marsprod_evidence.sql'
+Set-Content -Path $sqlFile -Value $sql -Encoding UTF8
+$sqlOut  = Join-Path $dir '01_sql_evidence.txt'
+$sqlcmd  = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
+if (-not $sqlcmd) {
+    Write-Note 'sqlcmd.exe NOT FOUND. Open marsprod_evidence.sql in SSMS (Windows auth), Query > Results To > Results to File, run it, and save the output as 01_sql_evidence.txt in this folder.'
+} else {
+    & sqlcmd.exe -S $SqlServer -E -i $sqlFile -o $sqlOut -s '|' -W -w 400 -y 0 -Y 0
+    if ($LASTEXITCODE -ne 0) { Write-Note "sqlcmd exit code $LASTEXITCODE (connection problem?). Check 01_sql_evidence.txt." }
+    $msgCount = @(Select-String -Path $sqlOut -Pattern '^Msg \d+' -ErrorAction SilentlyContinue).Count
+    Write-Note "SQL evidence written to 01_sql_evidence.txt. SQL error lines inside it: $msgCount (section 3 needs sysadmin for xp_readerrorlog)."
+}
+
+# ---------- 2. Windows events in each window (02_windows_events.csv) ----------
+$events = New-Object System.Collections.Generic.List[object]
+$hvLogs = @()
+try { $hvLogs = @((Get-WinEvent -ListLog 'Microsoft-Windows-Hyper-V*' -ErrorAction Stop | Where-Object { $_.IsEnabled -and $_.RecordCount -gt 0 }).LogName) } catch { }
+$logsToCheck = @('System', 'Application') + $hvLogs
+foreach ($w in $windows) {
+    foreach ($ln in $logsToCheck) {
+        try {
+            $hits = Get-WinEvent -FilterHashtable @{ LogName = $ln; StartTime = [datetime]$w.S; EndTime = [datetime]$w.E } -ErrorAction Stop |
+                    Where-Object { $_.LevelDisplayName -in 'Critical', 'Error', 'Warning' }
+            foreach ($x in $hits) {
+                $events.Add([pscustomobject]@{ Window = $w.N; Log = $ln; TimeCreated = $x.TimeCreated; Id = $x.Id;
+                    Provider = $x.ProviderName; Level = $x.LevelDisplayName; Message = (($x.Message -split "`n")[0]) })
+            }
+        } catch { Write-Note "No events in $ln for $($w.N)" }
+    }
+}
+$events | Export-Csv -Path (Join-Path $dir '02_windows_events.csv') -NoTypeInformation -Encoding UTF8
+
+# ---------- 3. Scheduled tasks that ran in each window (03_scheduled_tasks.csv) ----------
+$taskInfo = Get-ScheduledTask -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+$taskRows = foreach ($w in $windows) {
+    $taskInfo | Where-Object { $_.LastRunTime -ge [datetime]$w.S -and $_.LastRunTime -le [datetime]$w.E } |
+        Select-Object @{ n = 'Window'; e = { $w.N } }, TaskName, TaskPath, LastRunTime, LastTaskResult
+}
+if ($taskRows) { $taskRows | Export-Csv -Path (Join-Path $dir '03_scheduled_tasks.csv') -NoTypeInformation -Encoding UTF8 }
+
+# ---------- 4. Disk and storage snapshot, no admin needed (04_disk_and_storage.txt) ----------
+$diskFile = Join-Path $dir '04_disk_and_storage.txt'
+function Add-Section([string]$title, [scriptblock]$code) {
+    Add-Content -Path $diskFile -Value "`n== $title =="
+    try { & $code | Out-String -Width 300 | Add-Content -Path $diskFile }
+    catch { Add-Content -Path $diskFile -Value "ERROR: $($_.Exception.Message)" }
+}
+Add-Section 'Logical disks: size and free space' {
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' |
+        Select-Object DeviceID, VolumeName, FileSystem,
+            @{ n = 'SizeGB'; e = { [math]::Round($_.Size / 1GB, 1) } },
+            @{ n = 'FreeGB'; e = { [math]::Round($_.FreeSpace / 1GB, 1) } } | Format-Table -AutoSize
+}
+Add-Section 'Physical disks: model and status' {
+    Get-CimInstance Win32_DiskDrive |
+        Select-Object Index, Model, InterfaceType, Status, @{ n = 'SizeGB'; e = { [math]::Round($_.Size / 1GB, 1) } } | Format-Table -AutoSize
+}
+Add-Section 'Live disk latency, D: and F: (3 samples x 5 s; needs Performance Monitor Users, else ERROR is expected)' {
+    (Get-Counter -Counter '\LogicalDisk(*)\Avg. Disk sec/Read', '\LogicalDisk(*)\Avg. Disk sec/Write' -SampleInterval 5 -MaxSamples 3 -ErrorAction Stop).CounterSamples |
+        Where-Object { $_.InstanceName -match '^[DdFf]:$' } |
+        Select-Object Path, @{ n = 'Value'; e = { [math]::Round($_.CookedValue, 4) } } | Format-Table -AutoSize
+}
+
+# ---------- 5. Pack the folder into one zip to send ----------
+Write-Note 'Run finished.'
+$zip = "$dir.zip"
+Compress-Archive -Path $dir -DestinationPath $zip -Force
+Write-Host ''
+Write-Host "DONE. Send this file: $zip"
 
 
-/*---------------------------------------------------------------------
-  9. Cached statements that SPILLED to tempdb (works without Query Store)
-     Spills are in 8 KB pages. Plan cache can be evicted, so a missing
-     statement does not prove it did not run.
----------------------------------------------------------------------*/
-SELECT TOP (25)
-       qs.last_execution_time,
-       qs.execution_count,
-       max_spill_mb  = qs.max_spills * 8 / 1024,
-       last_spill_mb = qs.last_spills * 8 / 1024,
-       total_spill_mb= qs.total_spills * 8 / 1024,
-       max_grant_mb  = qs.max_grant_kb / 1024,
-       last_elapsed_ms = qs.last_elapsed_time / 1000,
-       database_name = DB_NAME(st.dbid),
-       statement_text = SUBSTRING(st.text, (qs.statement_start_offset / 2) + 1,
-                        ((CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(st.text)
-                           ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1)
-FROM   sys.dm_exec_query_stats AS qs
-CROSS  APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
-WHERE  qs.total_spills > 0
-  AND  qs.last_execution_time >= @WindowStart
-ORDER  BY qs.max_spills DESC;
-
-
-/*---------------------------------------------------------------------
-  10. SQL Server error log: Error 1105 and tempdb messages in the window
----------------------------------------------------------------------*/
-EXEC sys.sp_readerrorlog 0, 1, N'1105', NULL, @WindowStart, @WindowEnd, N'asc';
-EXEC sys.sp_readerrorlog 0, 1, N'tempdb', NULL, @WindowStart, @WindowEnd, N'asc';
-
-
-/*---------------------------------------------------------------------
-  11. Currently running requests with the largest memory grants
-      (big grants + low estimates are a common cause of spills)
----------------------------------------------------------------------*/
-SELECT TOP (15)
-       mg.session_id,
-       s.login_name,
-       s.host_name,
-       s.program_name,
-       requested_mb = mg.requested_memory_kb / 1024,
-       granted_mb   = mg.granted_memory_kb   / 1024,
-       used_mb      = mg.used_memory_kb      / 1024,
-       mg.wait_time_ms,
-       sql_text     = t.text
-FROM   sys.dm_exec_query_memory_grants AS mg
-JOIN   sys.dm_exec_sessions            AS s ON s.session_id = mg.session_id
-OUTER  APPLY sys.dm_exec_sql_text(mg.sql_handle) AS t
-ORDER  BY mg.granted_memory_kb DESC;
-
-
-/*=====================================================================
-  12. OPTIONAL (run once, review first): Extended Events session to
-      capture the exact statement the NEXT time tempdb grows or spills.
-      Uses ring_buffer so nothing is written to the C: drive.
-      Remove the comment markers to deploy.
-=====================================================================*/
-/*
-CREATE EVENT SESSION [tempdb_growth_watch] ON SERVER
-ADD EVENT sqlserver.database_file_size_change
-(
-    ACTION (sqlserver.session_id, sqlserver.client_app_name, sqlserver.client_hostname,
-            sqlserver.username, sqlserver.sql_text)
-    WHERE ([database_id] = (2))
-),
-ADD EVENT sqlserver.sort_warning
-(
-    ACTION (sqlserver.session_id, sqlserver.client_app_name, sqlserver.client_hostname,
-            sqlserver.username, sqlserver.database_name, sqlserver.sql_text)
-),
-ADD EVENT sqlserver.hash_warning
-(
-    ACTION (sqlserver.session_id, sqlserver.client_app_name, sqlserver.client_hostname,
-            sqlserver.username, sqlserver.database_name, sqlserver.sql_text)
-)
-ADD TARGET package0.ring_buffer (SET max_memory = 4096)
-WITH (MAX_DISPATCH_LATENCY = 5 SECONDS, STARTUP_STATE = ON);
-
-ALTER EVENT SESSION [tempdb_growth_watch] ON SERVER STATE = START;
-
--- Read captured events later:
-SELECT CAST(t.target_data AS xml) AS captured_events
-FROM   sys.dm_xe_session_targets AS t
-JOIN   sys.dm_xe_sessions        AS s ON s.address = t.event_session_address
-WHERE  s.name = N'tempdb_growth_watch' AND t.target_name = N'ring_buffer';
-
--- Stop / remove when done:
--- ALTER EVENT SESSION [tempdb_growth_watch] ON SERVER STATE = STOP;
--- DROP EVENT SESSION  [tempdb_growth_watch] ON SERVER;
-*/
 
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Temp\Collect-MARSPROD-Evidence.ps1 -SqlServer localhost
