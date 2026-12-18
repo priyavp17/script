@@ -1,0 +1,60 @@
+/* =====================================================================
+   MS-08 Full backup missing, MS-09 Differential backup missing,
+   MS-10 Log backup missing  ->  checked once a day  -  all servers
+   Requested by Naresh 18 Dec 2026 (to cut the repeating backup mails).
+
+   What it does: sets CheckEvery = 'Daily', FrequencyMinutes = 1440 for
+   MS-08, MS-09, MS-10 in DBAMON.AlertConfig. They then run in the
+   "DBAMON - Daily" job (07:00 IST) instead of hourly / every 15 min.
+   Thresholds, Enabled flags, exclusions and every other alert are unchanged.
+
+   The script stops with a message if the "DBAMON - Daily" job does not
+   exist on this server (then re-run 07_Agent_Jobs.sql after this script).
+
+   Safe to run more than once. Run on each server (it switches to DBADB).
+
+   NOTE: the matrix has Check every = Daily for these three since 18 Dec,
+   so configs generated after that keep it. <Server>_Config.sql files
+   generated before 18 Dec set them back to Hourly / 15 min: regenerate
+   before re-running one, or run this script again after it.
+
+   Undo:
+     UPDATE DBADB.DBAMON.AlertConfig SET CheckEvery = 'Hourly', FrequencyMinutes = 60,  ModifiedAt = SYSDATETIME() WHERE AlertID IN ('MS-08','MS-09');
+     UPDATE DBADB.DBAMON.AlertConfig SET CheckEvery = '15 min', FrequencyMinutes = 15,  ModifiedAt = SYSDATETIME() WHERE AlertID = 'MS-10';
+   ===================================================================== */
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+GO
+IF DB_ID(N'DBADB') IS NULL OR OBJECT_ID(N'DBADB.DBAMON.AlertConfig') IS NULL
+BEGIN
+    RAISERROR('DBADB.DBAMON.AlertConfig not found on %s - nothing to do.', 16, 1, @@SERVERNAME);
+    SET NOEXEC ON;
+END;
+GO
+IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'DBAMON - Daily')
+    RAISERROR('Job "DBAMON - Daily" does not exist on %s: run this script, then re-run 07_Agent_Jobs.sql so the daily job is created.', 10, 1, @@SERVERNAME) WITH NOWAIT;
+GO
+USE DBADB;
+GO
+
+SELECT 'Before' AS [When], @@SERVERNAME AS ServerName, AlertID, AlertName, Enabled, CheckEvery, FrequencyMinutes, ThresholdText, LastRunAt
+FROM DBAMON.AlertConfig WHERE AlertID IN ('MS-08', 'MS-09', 'MS-10') ORDER BY AlertID;
+
+UPDATE DBAMON.AlertConfig
+   SET CheckEvery = 'Daily', FrequencyMinutes = 1440, ModifiedAt = SYSDATETIME()
+ WHERE AlertID IN ('MS-08', 'MS-09', 'MS-10')
+   AND (FrequencyMinutes <> 1440 OR CheckEvery <> 'Daily');
+
+PRINT CONCAT('MS-08/09/10 set to Daily on ', @@SERVERNAME, ' (rows changed: ', @@ROWCOUNT, ').');
+
+SELECT 'After' AS [When], @@SERVERNAME AS ServerName, AlertID, AlertName, Enabled, CheckEvery, FrequencyMinutes, ThresholdText, ModifiedAt
+FROM DBAMON.AlertConfig WHERE AlertID IN ('MS-08', 'MS-09', 'MS-10') ORDER BY AlertID;
+
+SELECT j.name AS DailyJob, j.enabled AS JobEnabled, s.active_start_time AS StartTime_hhmmss_ServerLocal
+FROM msdb.dbo.sysjobs j
+LEFT JOIN msdb.dbo.sysjobschedules js ON js.job_id = j.job_id
+LEFT JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id
+WHERE j.name = N'DBAMON - Daily';
+GO
+SET NOEXEC OFF;
+GO
