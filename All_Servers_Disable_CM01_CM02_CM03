@@ -1,0 +1,47 @@
+/* =====================================================================
+   Disable CM-01 Monitoring heartbeat, CM-02 Daily health digest and
+   CM-03 Weekly capacity forecast  -  all servers, all clients
+   Requested by Naresh 18 Dec 2026 (an alternate method will follow).
+
+   What it does: sets DBAMON.AlertConfig.Enabled = 0 for CM-01, CM-02, CM-03.
+   usp_RunChecks runs only enabled checks, so the Agent jobs keep running
+   every other check but these three mails stop.
+   No job, procedure, table or other alert is changed.
+
+   Safe to run more than once. Run on each server (it switches to DBADB).
+
+   NOTE: the matrix has CM-01/02/03 = N/A for every server since 18 Dec,
+   so configs generated after that keep them off. The <Server>_Config.sql
+   files generated before 18 Dec still turn them ON: if you re-run one of
+   those, regenerate it first or run this script again after it.
+
+   Undo:
+     UPDATE DBADB.DBAMON.AlertConfig SET Enabled = 1, ModifiedAt = SYSDATETIME()
+     WHERE AlertID IN ('CM-01', 'CM-02', 'CM-03');
+   ===================================================================== */
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+GO
+IF DB_ID(N'DBADB') IS NULL OR OBJECT_ID(N'DBADB.DBAMON.AlertConfig') IS NULL
+BEGIN
+    RAISERROR('DBADB.DBAMON.AlertConfig not found on %s - nothing to do.', 16, 1, @@SERVERNAME);
+    SET NOEXEC ON;
+END;
+GO
+USE DBADB;
+GO
+
+SELECT 'Before' AS [When], @@SERVERNAME AS ServerName, AlertID, AlertName, Enabled, LastRunAt, LastRunStatus
+FROM DBAMON.AlertConfig WHERE AlertID IN ('CM-01', 'CM-02', 'CM-03') ORDER BY AlertID;
+
+UPDATE DBAMON.AlertConfig
+   SET Enabled = 0, ModifiedAt = SYSDATETIME()
+ WHERE AlertID IN ('CM-01', 'CM-02', 'CM-03') AND Enabled = 1;
+
+PRINT CONCAT('CM-01/CM-02/CM-03 disabled on ', @@SERVERNAME, ' (rows changed: ', @@ROWCOUNT, ').');
+
+SELECT 'After' AS [When], @@SERVERNAME AS ServerName, AlertID, AlertName, Enabled, ModifiedAt
+FROM DBAMON.AlertConfig WHERE AlertID IN ('CM-01', 'CM-02', 'CM-03') ORDER BY AlertID;
+GO
+SET NOEXEC OFF;
+GO
